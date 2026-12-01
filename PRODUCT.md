@@ -16,6 +16,9 @@ Möbius instance when its normal interface is unavailable.
 - Fail closed on expiry, replay, identity drift, redirects, or oversized data.
 - End inactive sessions after 20 minutes and every session within one hour;
   show both the automatic policy and the server-issued deadline in the UI.
+- End Recovery shortly after the last open page leaves; a page reloaded
+  within the grace period stays in the same session. If the browser does
+  not deliver the departure, keep the normal server-side expiry as fallback.
 - Renew the idle deadline only for owner or agent work, never for a page visit
   or a background readiness check.
 
