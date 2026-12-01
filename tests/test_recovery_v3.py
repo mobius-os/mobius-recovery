@@ -469,3 +469,105 @@ def test_brand_assets_are_a_fixed_same_origin_set(monkeypatch, tmp_path) -> None
 
     for name in ("app.py", "LICENSE-Inter.txt", "..%2Fapp.py"):
       assert client.get(f"/assets/{name}").status_code == 404
+
+
+def test_brain_reads_do_not_renew_a_session_and_only_the_owner_can_set_choices(
+  tmp_path, monkeypatch,
+) -> None:
+  payload = exchange_payload()
+  paths = []
+
+  def transport(request: httpx.Request) -> httpx.Response:
+    paths.append(request.url.path)
+    if request.url.path == "/recovery/exchange":
+      return httpx.Response(200, json=payload)
+    if request.url.path == "/recovery/exchange/ack":
+      return httpx.Response(200, json={"status": "acknowledged",
+        "idle_expires_at": payload["idle_expires_at"],
+        "expires_at": payload["expires_at"]})
+    if request.url.path == "/internal/recovery/exec":
+      return httpx.Response(200, json={"stdout_base64": "MAo=", "stderr_base64": "",
+        "exit_code": 0, "idle_expires_at": payload["idle_expires_at"],
+        "expires_at": payload["expires_at"]})
+    raise AssertionError(request.url.path)
+
+  usage_reads = []
+  usage = {"windows": [{"label": "Weekly", "used_percent": 23, "resets_at": None}]}
+  def read(_auth, generation):
+    usage_reads.append(generation)
+    return usage
+
+  monkeypatch.setattr(app_module, "harden_process", lambda: None)
+  monkeypatch.setattr(app_module, "read_claude_usage", read)
+  app = create_app(
+    settings(), control_transport=httpx.MockTransport(transport),
+    broker_path=tmp_path / "broker" / "command.sock",
+  )
+  monkeypatch.setattr(app.state.providers, "status", lambda: {"claude": True, "codex": False})
+  with TestClient(app, base_url="https://worker.example") as client:
+    assert client.get("/api/brain/claude").status_code == 401
+    assert client.get("/api/brain-usage").status_code == 401
+    assert client.post(
+      "/session/start", data={"code": "one-time", "instance_id": "mob_instance-1"},
+      headers={"Origin": ORIGIN, "Sec-Fetch-Site": "cross-site"},
+    ).status_code == 200
+    before = len(paths)
+    brain = client.get("/api/brain/claude").json()
+    assert brain["usage"] == usage and brain["context"] is None
+    assert any(model["id"] == "opus" for model in brain["models"])
+    assert brain["selected_effort"] is None and brain["default_effort"] == "medium"
+    assert client.get("/api/brain/codex").json() == {
+      "connected": False, "models": [], "selected_model": None,
+      "selected_effort": None, "default_effort": None, "efforts": [],
+      "usage": None, "context": None,
+    }
+    empty_usage = {"input_tokens": 0, "output_tokens": 0, "reported_turns": 0, "total_turns": 0}
+    assert client.get("/api/brain-usage").json() == empty_usage
+    assert client.put("/api/brain/claude", json={"model": "opus"}).status_code == 403
+    same_origin = {"Origin": "https://worker.example", "Sec-Fetch-Site": "same-origin"}
+    invalid = client.put("/api/brain/claude", headers=same_origin, json={"model": "not-in-picker"})
+    assert invalid.status_code == 400
+    pick = client.put("/api/brain/claude", headers=same_origin, json={"model": "opus"})
+    assert pick.json() == {"selected_model": "opus", "selected_effort": None}
+    assert client.put("/api/brain/claude", headers=same_origin, json={"effort": "xhigh"}).json() == {
+      "selected_model": "opus", "selected_effort": "xhigh",
+    }
+    invalid_effort = client.put("/api/brain/claude", headers=same_origin, json={
+      "model": "sonnet", "effort": "ultracode",
+    })
+    assert invalid_effort.status_code == 400
+    assert invalid_effort.json()["error"]["code"] == "invalid_effort"
+    assert client.put("/api/brain/codex", headers=same_origin, json={"effort": "low"}).status_code == 401
+
+    session = app.state.sessions.get(client.cookies.get(COOKIE_NAME))
+    session.brain.claude.context = {"used": 123, "maximum": 1000, "model": "claude-opus"}
+    selected = client.get("/api/brain/claude").json()
+    assert selected["context"]["used"] == 123
+    assert (selected["selected_model"], selected["selected_effort"]) == ("opus", "xhigh")
+    assert app.state.turns.claim_turn("claude")
+    blocked = client.put("/api/brain/claude", headers=same_origin, json={"effort": None})
+    assert blocked.status_code == 409
+    app.state.turns.release_turn()
+    assert client.put("/api/brain/claude", headers=same_origin, json={"model": None}).json() == {
+      "selected_model": None, "selected_effort": "xhigh",
+    }
+    assert client.put("/api/brain/claude", headers=same_origin, json={"effort": None}).json() == {
+      "selected_model": None, "selected_effort": None,
+    }
+    assert client.get("/api/brain/claude").json()["context"] is None
+    session.brain.chat_usage.total_turns = 2
+    session.brain.chat_usage.report((129, 9))
+    assert client.get("/api/brain-usage").json() == {
+      "input_tokens": 129, "output_tokens": 9, "reported_turns": 1, "total_turns": 2,
+    }
+    assert len(usage_reads) == 1
+    assert len(paths) == before
+
+    old_token = client.cookies.get(COOKIE_NAME)
+    payload["session_id"] = "rec_replacement"
+    assert client.post(
+      "/session/start", data={"code": "new-handoff", "instance_id": "mob_instance-1"},
+      headers={"Origin": ORIGIN, "Sec-Fetch-Site": "cross-site"},
+    ).status_code == 200
+    assert client.get("/api/brain-usage").json() == empty_usage
+    assert app.state.sessions.get(old_token) is None

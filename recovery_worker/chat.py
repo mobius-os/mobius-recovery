@@ -4,17 +4,19 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
 import shutil
-import signal
 import threading
 import time
 from collections.abc import AsyncIterator
+from dataclasses import dataclass
 
+from .brain import PROVIDERS
+from .claude_brain import ClaudeContext, claude_turn_tokens
+from .codex_brain import codex_context, codex_turn_tokens, codex_usage, open_codex, start_codex_turn
 from .config import STATE_DIR
+from .provider_process import terminate_process
 from .providers import (
   CLAUDE_DIR,
-  CODEX_DIR,
   ProviderAuth,
   subprocess_env,
   terminate_descendants,
@@ -29,6 +31,11 @@ MAX_TURN_SECONDS = 900
 MAX_CLI_OUTPUT_BYTES = 16 * 1024 * 1024
 MAX_TOOL_DETAIL_CHARS = 2_000
 MAX_TOOL_INPUT_BUFFER_CHARS = 8_000
+
+
+@dataclass
+class _TurnUsage:
+  reported: tuple[int, int] | None = None
 
 
 class TurnCoordinator:
@@ -160,73 +167,67 @@ def _tool_detail(value: object) -> str:
   return _bounded_tool_text(value)
 
 
-def _provider_events(
-  provider: str,
+def _claude_events(
   event: dict,
   pending_tools: dict[int, dict],
 ) -> list[dict]:
   """Normalize provider JSONL while retaining complete tool input summaries."""
   normalized: list[dict] = []
-  if provider == "claude":
-    if event.get("type") == "result" and event.get("is_error"):
-      return [{
-        "type": "error",
-        "message": str(event.get("result", "Provider error"))[:1000],
-      }]
-    if event.get("type") != "stream_event":
-      return normalized
-    inner = event.get("event") or {}
-    index = inner.get("index")
-    if not isinstance(index, int):
-      index = -1
-    if inner.get("type") == "content_block_start":
-      block = inner.get("content_block") or {}
-      if block.get("type") == "tool_use":
-        pending_tools[index] = {
-          "name": str(block.get("name") or "Tool")[:80],
-          "input": block.get("input"),
-          "partial": "",
-        }
-    elif inner.get("type") == "content_block_delta":
-      delta = inner.get("delta") or {}
-      if delta.get("type") == "text_delta" and delta.get("text"):
-        normalized.append({"type": "text", "content": str(delta["text"])})
-      elif delta.get("type") == "input_json_delta" and index in pending_tools:
-        partial = str(delta.get("partial_json") or "")
-        current = pending_tools[index]["partial"]
-        pending_tools[index]["partial"] = (
-          current + partial
-        )[:MAX_TOOL_INPUT_BUFFER_CHARS]
-    elif inner.get("type") == "content_block_stop":
-      tool = pending_tools.pop(index, None)
-      if tool:
-        value = tool["input"]
-        if tool["partial"]:
-          try:
-            value = json.loads(tool["partial"])
-          except json.JSONDecodeError:
-            value = tool["partial"]
-        normalized.append({
-          "type": "tool",
-          "name": tool["name"],
-          "detail": _tool_detail(value),
-        })
+  if event.get("type") == "result" and event.get("is_error"):
+    return [{
+      "type": "error",
+      "message": str(event.get("result", "Provider error"))[:1000],
+    }]
+  if event.get("type") != "stream_event":
     return normalized
-
-  if event.get("type") != "item.completed":
-    return normalized
-  item = event.get("item") or {}
-  item_type = item.get("type")
-  if item_type == "agent_message" and item.get("text"):
-    normalized.append({"type": "text", "content": str(item["text"])})
-  elif item_type in {"tool_use", "command_execution", "commandExecution"}:
-    is_command = item_type in {"command_execution", "commandExecution"}
-    normalized.append({
-      "type": "tool",
-      "name": str(item.get("name") or ("Command" if is_command else "Tool"))[:80],
-      "detail": _tool_detail(item.get("command") or item.get("input")),
-    })
+  inner = event.get("event") or {}
+  index = inner.get("index")
+  if not isinstance(index, int):
+    index = -1
+  if inner.get("type") == "content_block_start":
+    block = inner.get("content_block") or {}
+    if block.get("type") == "tool_use":
+      pending_tools[index] = {
+        "name": str(block.get("name") or "Tool")[:80],
+        "input": block.get("input"),
+        "partial": "",
+      }
+  elif inner.get("type") == "content_block_delta":
+    delta = inner.get("delta") or {}
+    if delta.get("type") == "text_delta" and delta.get("text"):
+      normalized.append({"type": "text", "content": str(delta["text"])})
+    elif delta.get("type") == "input_json_delta" and index in pending_tools:
+      partial = str(delta.get("partial_json") or "")
+      current = pending_tools[index]["partial"]
+      pending_tools[index]["partial"] = (
+        current + partial
+      )[:MAX_TOOL_INPUT_BUFFER_CHARS]
+  elif inner.get("type") == "content_block_stop":
+    tool = pending_tools.pop(index, None)
+    if tool:
+      value = tool["input"]
+      if tool["partial"]:
+        try:
+          value = json.loads(tool["partial"])
+        except json.JSONDecodeError:
+          value = tool["partial"]
+      normalized.append({
+        "type": "tool",
+        "name": tool["name"],
+        "detail": _tool_detail(value),
+      })
   return normalized
+
+
+def _codex_item_events(item: dict) -> list[dict]:
+  item_type = item.get("type")
+  if item_type == "agentMessage" and isinstance(item.get("text"), str) and item["text"]:
+    return [{"type": "text", "content": item["text"]}]
+  if item_type == "commandExecution":
+    return [{
+      "type": "tool", "name": "Command", "detail": _tool_detail(item.get("command")),
+    }]
+  return []
 
 
 def _record_provider_event(
@@ -254,42 +255,13 @@ def _flush_assistant(
   assistant_segment.clear()
 
 
-def _kill_group(proc: asyncio.subprocess.Process, sig: int) -> None:
-  try:
-    os.killpg(proc.pid, sig)
-  except (ProcessLookupError, PermissionError):
-    pass
-
-
-async def _terminate(proc: asyncio.subprocess.Process) -> None:
-  if proc.returncode is not None:
-    return
-  _kill_group(proc, signal.SIGTERM)
-  try:
-    await asyncio.wait_for(proc.wait(), 3)
-    return
-  except (asyncio.TimeoutError, asyncio.CancelledError):
-    pass
-  _kill_group(proc, signal.SIGKILL)
-  try:
-    await proc.wait()
-  except BaseException:
-    pass
-
-
-def _environment(session: RecoverySession, provider: str) -> dict[str, str]:
+def _claude_environment(session: RecoverySession) -> dict[str, str]:
   env = subprocess_env()
   env.update({
-    # Generic CLI/user memory belongs to the unpredictable session workspace,
-    # not the process-wide /state home. Provider credentials remain in their
-    # explicit directories and both locations are destroyed on quiesce.
     "HOME": str(session.workspace or STATE_DIR),
     "MOBIUS_RECOVERY_BROKER_SOCKET": str(STATE_DIR / "broker" / "command.sock"),
+    "CLAUDE_CONFIG_DIR": str(CLAUDE_DIR),
   })
-  if provider == "claude":
-    env["CLAUDE_CONFIG_DIR"] = str(CLAUDE_DIR)
-  else:
-    env["CODEX_HOME"] = str(CODEX_DIR)
   return env
 
 
@@ -307,60 +279,47 @@ async def _stderr(proc: asyncio.subprocess.Process) -> bytes:
   return bytes(result)
 
 
-async def _spawn(
-  provider: str,
+async def _spawn_claude(
   session: RecoverySession,
   provider_auth: ProviderAuth,
   workspaces: SessionWorkspaces,
+  turn_usage: _TurnUsage,
 ) -> AsyncIterator[dict]:
-  binary = shutil.which(provider)
+  binary = shutil.which("claude")
   if not binary:
-    yield {"type": "error", "message": f"{provider} CLI is unavailable."}
+    yield {"type": "error", "message": "Claude CLI is unavailable."}
     return
   try:
     workspace = workspaces.validate(session.workspace)
   except OSError:
     yield {"type": "error", "message": "Recovery workspace is unavailable."}
     return
-  prompt = _history(session)
-  if provider == "claude":
-    command = [
-      binary,
-      "--print",
-      "--input-format", "text",
-      "--output-format", "stream-json",
-      "--verbose",
-      "--include-partial-messages",
-      "--no-session-persistence",
-      "--safe-mode",
-      "--disable-slash-commands",
-      "--tools", "Bash",
-      "--dangerously-skip-permissions",
-      "--system-prompt", SYSTEM_PROMPT,
-    ]
-    stdin_payload = prompt
-  else:
-    command = [
-      binary,
-      "exec",
-      "--json",
-      "--ephemeral",
-      "--ignore-user-config",
-      "--ignore-rules",
-      "--skip-git-repo-check",
-      "--dangerously-bypass-approvals-and-sandbox",
-      "-C", str(workspace),
-      "-",
-    ]
-    stdin_payload = f"{SYSTEM_PROMPT}\n\n---\n\n{prompt}"
+  brain = session.brain.claude
+  context = ClaudeContext()
+  command = [
+    binary,
+    "--print",
+    "--input-format", "text",
+    "--output-format", "stream-json",
+    "--verbose",
+    "--include-partial-messages",
+    "--no-session-persistence",
+    "--safe-mode",
+    "--disable-slash-commands",
+    "--tools", "Bash",
+    "--dangerously-skip-permissions",
+    "--system-prompt", SYSTEM_PROMPT,
+    *(["--model", brain.model] if brain.model else []),
+    *(["--effort", brain.effort] if brain.effort is not None else []),
+  ]
+  stdin_payload = _history(session)
   try:
     generation = session.provider_generation
     if generation is None:
       raise ProtocolError(
         "auth_expired", "Recovery provider session is closed.", 401
       )
-    if provider == "claude":
-      await asyncio.to_thread(provider_auth.ensure_claude, generation)
+    await asyncio.to_thread(provider_auth.ensure_claude, generation)
     # clear() takes this same guard before disabling the generation. If
     # revocation wins, no child starts; if launch wins, cleanup observes and
     # kills the registered descendant before it returns.
@@ -375,7 +334,7 @@ async def _spawn(
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
         close_fds=True,
-        env=_environment(session, provider),
+        env=_claude_environment(session),
         cwd=workspace,
         start_new_session=True,
       )
@@ -383,7 +342,7 @@ async def _spawn(
     yield {"type": "error", "code": exc.code, "message": exc.message}
     return
   except OSError:
-    yield {"type": "error", "message": f"{provider} CLI could not start."}
+    yield {"type": "error", "message": "Claude CLI could not start."}
     return
   stderr_task = asyncio.create_task(_stderr(proc))
   assistant_segment: list[str] = []
@@ -417,30 +376,119 @@ async def _spawn(
         event = json.loads(line.decode("utf-8"))
       except (UnicodeDecodeError, json.JSONDecodeError):
         continue
-      for normalized in _provider_events(provider, event, pending_tools):
+      if not isinstance(event, dict):
+        continue
+      if turn_usage.reported is None:
+        turn_usage.reported = claude_turn_tokens(event)
+      observed = context.observe(event)
+      if observed is not None:
+        brain.context = observed
+        yield {"type": "context", **observed}
+      for normalized in _claude_events(event, pending_tools):
         _record_provider_event(session, normalized, assistant_segment)
         yield normalized
     if timed_out:
       yield {"type": "error", "message": "Recovery turn timed out after 15 minutes."}
     if proc.returncode is None:
-      await _terminate(proc)
+      await terminate_process(proc)
     stderr = await stderr_task
     if proc.returncode not in {0, None}:
       detail = stderr.decode("utf-8", "replace").strip()[:1000]
       if "auth" in detail.lower() or "login" in detail.lower():
-        await asyncio.to_thread(provider_auth.invalidate, provider, generation)
-        detail = f"{provider.title()} authentication failed. Reconnect it and retry."
+        await asyncio.to_thread(provider_auth.invalidate, "claude", generation)
+        detail = "Claude authentication failed. Reconnect it and retry."
         yield {
           "type": "error", "code": "provider_auth_required", "message": detail,
         }
       else:
-        yield {"type": "error", "message": detail or f"{provider} exited unexpectedly."}
+        yield {"type": "error", "message": detail or "Claude exited unexpectedly."}
   finally:
     _flush_assistant(session, assistant_segment)
-    await _terminate(proc)
+    await terminate_process(proc)
     if not stderr_task.done():
       stderr_task.cancel()
     await asyncio.gather(stderr_task, return_exceptions=True)
+
+
+async def _spawn_codex(
+  session: RecoverySession,
+  provider_auth: ProviderAuth,
+  workspaces: SessionWorkspaces,
+  turn_usage: _TurnUsage,
+) -> AsyncIterator[dict]:
+  generation = session.provider_generation
+  if generation is None or session.revoked or session.finishing:
+    yield {"type": "error", "code": "auth_expired", "message": "Recovery session expired."}
+    return
+  brain = session.brain.codex
+  assistant_segment: list[str] = []
+  try:
+    workspace = workspaces.validate(session.workspace)
+    async with open_codex(
+      provider_auth, generation, workspace, timeout=MAX_TURN_SECONDS,
+      broker_socket=str(STATE_DIR / "broker" / "command.sock"),
+    ) as client:
+      thread_id, turn_id, model = await start_codex_turn(
+        client, _history(session), SYSTEM_PROMPT, brain.model, brain.effort,
+      )
+      latest_total = None
+      async for packet in client.events():
+        method, params = packet.get("method"), packet.get("params")
+        if not isinstance(params, dict):
+          continue
+        if method == "account/rateLimits/updated":
+          usage = codex_usage(params)
+          if usage is not None:
+            brain.usage = usage
+            # A limit update without a catalog must not delay the first
+            # model/effort lookup when the owner opens Brain after a turn.
+            if brain.models:
+              brain.checked_at = time.monotonic()
+          continue
+        if params.get("threadId") != thread_id:
+          continue
+        if method == "turn/completed":
+          turn = params.get("turn")
+          if not isinstance(turn, dict) or turn.get("id") != turn_id:
+            continue
+          if turn.get("status") == "completed":
+            turn_usage.reported = latest_total
+          else:
+            error = turn.get("error")
+            kind = error.get("codexErrorInfo") if isinstance(error, dict) else None
+            if kind == "unauthorized":
+              await asyncio.to_thread(provider_auth.invalidate, "codex", generation)
+              yield {
+                "type": "error", "code": "provider_auth_required",
+                "message": "Codex authentication failed. Reconnect it and retry.",
+              }
+            elif kind in ("usageLimitExceeded", "rateLimitExceeded"):
+              yield {"type": "error", "message": "Codex reached a usage limit. Check Usage in the brain menu."}
+            elif kind == "modelNotFound":
+              yield {"type": "error", "message": "This model is unavailable. Choose a different model and retry."}
+            else:
+              yield {"type": "error", "message": "Codex could not finish this Recovery turn."}
+          break
+        if params.get("turnId") != turn_id:
+          continue
+        if method == "model/rerouted" and isinstance(params.get("toModel"), str):
+          model = params["toModel"]
+        elif method == "thread/tokenUsage/updated":
+          latest_total = codex_turn_tokens(params)
+          observed = codex_context(params, model)
+          if observed is not None:
+            brain.context = observed
+            yield {"type": "context", **observed}
+        elif method == "item/completed" and isinstance(params.get("item"), dict):
+          for event in _codex_item_events(params["item"]):
+            _record_provider_event(session, event, assistant_segment)
+            yield event
+  except TimeoutError:
+    yield {"type": "error", "message": "Recovery turn timed out after 15 minutes."}
+  except ProtocolError as exc:
+    yield {"type": "error", "code": exc.code, "message": exc.message}
+  finally:
+    _flush_assistant(session, assistant_segment)
 
 
 async def stream_turn(
@@ -451,7 +499,7 @@ async def stream_turn(
   workspaces: SessionWorkspaces,
   turns: TurnCoordinator,
 ) -> AsyncIterator[dict]:
-  if provider not in {"claude", "codex"}:
+  if provider not in PROVIDERS:
     yield {"type": "error", "message": "Unsupported provider."}
     yield {"type": "done"}
     return
@@ -469,16 +517,23 @@ async def stream_turn(
     turns.release_turn()
     return
   session.add_message("user", message.strip())
+  usage = session.brain.chat_usage
+  usage.total_turns += 1
+  turn_usage = _TurnUsage()
   try:
-    async for event in _spawn(
-      provider, session, provider_auth, workspaces
-    ):
-      yield event
+    async with session.brain.codex_gate:
+      spawn = _spawn_claude if provider == "claude" else _spawn_codex
+      async for event in spawn(session, provider_auth, workspaces, turn_usage):
+        yield event
   except asyncio.CancelledError:
     raise
   except Exception:
     yield {"type": "error", "message": "Recovery provider failed unexpectedly."}
   finally:
+    # An error, disconnect or output without a complete report increases
+    # coverage's denominator only. Never infer totals from context readings.
+    if turn_usage.reported is not None:
+      usage.report(turn_usage.reported)
     # A CLI can spawn a helper into a fresh process group and then exit. Do not
     # leave that helper with access to the still-live session broker.
     await asyncio.to_thread(terminate_descendants)

@@ -92,3 +92,18 @@ Its elapsed time comes from the worker's turn coordinator, so revisiting the
 page does not restart it. Remote command summaries stay in their actual order
 between agent prose; internal build, protocol, and session identifiers stay out
 of the operator workspace.
+
+The Brain is the regular chat’s separate circular button beside the composer.
+Its upward menu uses the same compact allowance and context key above model
+rows, followed by the reasoning-effort stepper below the selected model and the
+Chat usage row. It adapts its scroll space to the visible viewport and does not
+blur a focused composer when opened. Models and effort levels are chosen from
+Recovery’s two connected providers; normal-chat-only actions do not appear in
+the worker.
+
+Usage comes from Recovery’s own connected providers, not the instance being
+repaired. The left hemisphere shows reported provider allowance; the right
+shows observed context-window occupancy. Either stays unfilled when unknown.
+Chat usage separately lists cumulative input and output reported across turns
+and says when coverage is partial. Reads do not extend the session or initiate
+inference, billing actions, or limit resets.
