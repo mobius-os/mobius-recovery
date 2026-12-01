@@ -32,6 +32,7 @@ CODEX_DIR = PROVIDERS_DIR / "codex"
 _CLAUDE_CLIENT_ID = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"
 _AUTHORIZE_URL = "https://claude.com/cai/oauth/authorize"
 _TOKEN_URL = "https://platform.claude.com/v1/oauth/token"
+_CLAUDE_USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
 _REDIRECT_URI = "https://platform.claude.com/oauth/code/callback"
 _SCOPES = (
   "org:create_api_key user:profile user:inference "
@@ -466,6 +467,36 @@ class ProviderAuth:
       self._private_json(
         CLAUDE_DIR / ".credentials.json", document, generation
       )
+
+  def _claude_usage_payload(self, generation: int) -> object:
+    """Fetch only the allowance document; keep the token inside ProviderAuth."""
+    self.ensure_claude(generation)
+    with self._state_lock:
+      if not self._enabled or generation != self._generation:
+        return None
+      loaded = self._claude_document()
+      if loaded is None or not self._claude_access_current(loaded[1]):
+        return None
+      token = loaded[1]["accessToken"]
+    # Do not keep the state lock during provider I/O or follow redirects.
+    # A close may race this read; never return its result to a new session.
+    with httpx.Client(
+      timeout=5.0, trust_env=False, follow_redirects=False,
+      transport=self._claude_transport,
+    ) as client:
+      with client.stream("GET", _CLAUDE_USAGE_URL, headers={
+        "Authorization": f"Bearer {token}",
+        "anthropic-version": "2023-06-01",
+        "anthropic-beta": "oauth-2025-04-20",
+        "Content-Type": "application/json",
+      }) as response:
+        response.raise_for_status()
+        body = bytearray()
+        for chunk in response.iter_bytes(chunk_size=65536):
+          if len(body) + len(chunk) > _MAX_PROVIDER_RESPONSE_BYTES:
+            return None
+          body.extend(chunk)
+    return json.loads(body) if self.active_generation() == generation else None
 
   def _private_json(self, path: Path, value: dict, generation: int) -> None:
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
