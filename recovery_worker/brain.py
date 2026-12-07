@@ -25,6 +25,8 @@ class ProviderBrain:
   default_effort: str | None = None
   default_model_efforts: list[dict[str, str]] = field(default_factory=list)
   usage: dict | None = None
+  # Codex only: the raw rate-limit snapshot that rolling updates merge into.
+  rate_limits: dict | None = None
   context: dict | None = None
   checked_at: float | None = None
 

@@ -468,6 +468,7 @@ def create_app(
             workspace = workspaces.validate(session.workspace)
             await refresh_codex_brain(brain, providers, generation, workspace)
           except (OSError, ProtocolError):
+            brain.rate_limits = None
             brain.usage = None
     if session.revoked or session.finishing:
       raise ProtocolError("auth_required", "Recovery session expired.", 401)

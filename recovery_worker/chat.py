@@ -12,7 +12,10 @@ from dataclasses import dataclass
 
 from .brain import PROVIDERS
 from .claude_brain import ClaudeContext, claude_turn_tokens
-from .codex_brain import codex_context, codex_turn_tokens, codex_usage, open_codex, start_codex_turn
+from .codex_brain import (
+  codex_context, codex_limits_usage, codex_turn_tokens, merge_codex_limits, open_codex,
+  start_codex_turn,
+)
 from .config import STATE_DIR
 from .provider_process import terminate_process
 from .providers import (
@@ -437,8 +440,10 @@ async def _spawn_codex(
         if not isinstance(params, dict):
           continue
         if method == "account/rateLimits/updated":
-          usage = codex_usage(params)
+          limits = merge_codex_limits(brain.rate_limits, params.get("rateLimits"))
+          usage = codex_limits_usage(limits)
           if usage is not None:
+            brain.rate_limits = limits
             brain.usage = usage
             # A limit update without a catalog must not delay the first
             # model/effort lookup when the owner opens Brain after a turn.

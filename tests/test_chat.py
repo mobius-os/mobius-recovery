@@ -161,6 +161,11 @@ for data in (
     "supportedReasoningEfforts": [{"reasoningEffort": "xhigh"}],
   }]})
   session.brain.codex.select("fixture-model", "xhigh")
+  session.brain.codex.rate_limits = {
+    "limitId": "codex",
+    "primary": {"usedPercent": 62, "windowDurationMins": 300},
+    "secondary": {"usedPercent": 40, "windowDurationMins": 10080},
+  }
 
   turn_status = "completed"
   turn_count = 0
@@ -177,6 +182,14 @@ for data in (
 
     async def events(self):
       thread_id = f"thread-{turn_count}"
+      # Sparse rolling limit updates: one for the shown bucket, one for another.
+      yield {"method": "account/rateLimits/updated", "params": {"rateLimits": {
+        "limitId": "codex", "primary": None,
+        "secondary": {"usedPercent": 41, "windowDurationMins": 10080},
+      }}}
+      yield {"method": "account/rateLimits/updated", "params": {"rateLimits": {
+        "limitId": "other", "primary": {"usedPercent": 3, "windowDurationMins": 300},
+      }}}
       for thread, turn, input_total, output_total, last_input in (
         (thread_id, "turn", 100, 10, 100),
         (thread_id, "turn", 400, 40, 90),
@@ -226,6 +239,10 @@ for data in (
     {"type": "context", "used": 90, "maximum": 1000, "model": "fixture-model"},
     {"type": "done"},
   ]
+  assert session.brain.codex.usage == {"windows": [
+    {"label": "5-hour limit", "used_percent": 62, "resets_at": None},
+    {"label": "Weekly limit", "used_percent": 41, "resets_at": None},
+  ]}
   # Failed turns with only intermediate snapshots and rejected requests
   # contribute no tokens; only the accepted turn changes coverage.
   turn_status = "failed"

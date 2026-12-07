@@ -7,8 +7,8 @@ import pytest
 from recovery_worker import codex_brain
 from recovery_worker.brain import ProviderBrain
 from recovery_worker.codex_brain import (
-  codex_context, codex_models, codex_turn_tokens, codex_usage, open_codex, refresh_codex_brain,
-  start_codex_turn,
+  codex_context, codex_limits_usage, codex_models, codex_turn_tokens, codex_usage,
+  merge_codex_limits, open_codex, refresh_codex_brain, start_codex_turn,
 )
 from recovery_worker.protocol import ProtocolError
 from recovery_worker.providers import ProviderAuth
@@ -33,6 +33,9 @@ for line in sys.stdin:
   if method == "initialized":
     continue
   if method == "initialize":
+    opted_out = message["params"]["capabilities"]["optOutNotificationMethods"]
+    assert "item/commandExecution/outputDelta" in opted_out
+    assert "item/agentMessage/delta" in opted_out
     result = {}
   elif method == "model/list":
     result = {"data": [{
@@ -174,3 +177,36 @@ def test_codex_does_not_start_a_turn_if_local_instructions_were_loaded() -> None
 
   with pytest.raises(ProtocolError, match="Unexpected local instructions"):
     asyncio.run(start_codex_turn(UnexpectedInstructions(), "hello", "instructions", None))
+
+
+def test_rolling_rate_limit_updates_merge_into_the_shown_bucket() -> None:
+  read = {
+    "rateLimits": {"limitId": "other", "primary": {"usedPercent": 3, "windowDurationMins": 300}},
+    "rateLimitsByLimitId": {"codex": {
+      "limitId": "codex",
+      "primary": {"usedPercent": 62, "windowDurationMins": 300},
+      "secondary": {"usedPercent": 40, "windowDurationMins": 10080},
+    }},
+  }
+  shown = codex_usage(read)
+  assert [w["used_percent"] for w in shown["windows"]] == [62, 40]
+  current = read["rateLimitsByLimitId"]["codex"]
+  # A sparse update keeps the window it does not mention.
+  merged = merge_codex_limits(current, {
+    "limitId": "codex", "primary": None,
+    "secondary": {"usedPercent": 41, "windowDurationMins": 10080},
+  })
+  assert codex_limits_usage(merged) == {"windows": [
+    {"label": "5-hour limit", "used_percent": 62, "resets_at": None},
+    {"label": "Weekly limit", "used_percent": 41, "resets_at": None},
+  ]}
+  # Another bucket never replaces the shown one.
+  assert merge_codex_limits(current, {
+    "limitId": "other", "primary": {"usedPercent": 3, "windowDurationMins": 300},
+  }) is None
+  # Without a read yet, only Codex's own bucket (or an unnamed one) applies.
+  assert merge_codex_limits(None, {"limitId": "other", "primary": {"usedPercent": 1}}) is None
+  assert codex_limits_usage(merge_codex_limits(None, {
+    "primary": {"usedPercent": 5, "windowDurationMins": 300},
+  }))["windows"][0]["used_percent"] == 5
+  assert merge_codex_limits(current, "not a snapshot") is None

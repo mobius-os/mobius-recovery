@@ -25,6 +25,17 @@ from .providers import CODEX_DIR, ProviderAuth, subprocess_env
 _MAX_LINE = 1024 * 1024
 _MAX_OUTPUT = 16 * 1024 * 1024
 _MAX_QUEUED = 128
+# The runner reads only completed items; streamed deltas would repeat the
+# same output (and count it against _MAX_OUTPUT) before the completed item.
+_UNUSED_NOTIFICATIONS = (
+  "item/agentMessage/delta",
+  "item/plan/delta",
+  "item/commandExecution/outputDelta",
+  "item/fileChange/outputDelta",
+  "item/reasoning/summaryTextDelta",
+  "item/reasoning/summaryPartAdded",
+  "item/reasoning/textDelta",
+)
 # The image owns this directory, not the agent. A fresh home plus this cwd
 # keeps host/user/previous-turn config, rules, and instructions out of App
 # Server (which does not take exec's --ignore-user-config / --ignore-rules).
@@ -131,6 +142,7 @@ async def open_codex(
       client = CodexWire(process, timeout)
       await client.request("initialize", {
         "clientInfo": {"name": "mobius_recovery", "title": "Möbius Recovery", "version": "1"},
+        "capabilities": {"optOutNotificationMethods": list(_UNUSED_NOTIFICATIONS)},
       })
       await client.send({"method": "initialized"})
       yield client
@@ -184,11 +196,37 @@ def _reset_at(seconds: object) -> str | None:
     return None
 
 
-def codex_usage(response: dict) -> dict | None:
+def codex_limits(response: dict) -> dict | None:
+  """The rate-limit bucket Recovery shows: Codex's own, else the default."""
   buckets = response.get("rateLimitsByLimitId")
   if not isinstance(buckets, dict):
     buckets = {}
   limits = buckets.get("codex") or response.get("rateLimits")
+  return limits if isinstance(limits, dict) else None
+
+
+def merge_codex_limits(current: dict | None, update: object) -> dict | None:
+  """Apply an ``account/rateLimits/updated`` notification.
+
+  It is a sparse rolling update for one bucket: merge its non-null values
+  into the last read snapshot, and ignore buckets other than the shown one.
+  Returns None when the update does not apply."""
+  if not isinstance(update, dict):
+    return None
+  limit_id = update.get("limitId")
+  shown_id = current.get("limitId") if current else None
+  if limit_id is not None and limit_id != (shown_id or "codex"):
+    return None
+  merged = dict(current or {})
+  merged.update({key: value for key, value in update.items() if value is not None})
+  return merged
+
+
+def codex_usage(response: dict) -> dict | None:
+  return codex_limits_usage(codex_limits(response))
+
+
+def codex_limits_usage(limits: dict | None) -> dict | None:
   if not isinstance(limits, dict):
     return None
   windows = []
@@ -277,6 +315,8 @@ async def refresh_codex_brain(
         if default is not None:
           brain.default_model_efforts = default["efforts"]
           brain.default_effort = default["default_effort"]
-      brain.usage = codex_usage(await client.request("account/rateLimits/read"))
+      brain.rate_limits = codex_limits(await client.request("account/rateLimits/read"))
+      brain.usage = codex_limits_usage(brain.rate_limits)
   except (OSError, ProtocolError, TimeoutError, ValueError):
+    brain.rate_limits = None
     brain.usage = None
