@@ -439,3 +439,53 @@ const history = { messages: [{ role: 'assistant', content: 'new response' }] };
   expect(rows.at(-1).text, 'a newer send', 'late history response cannot erase newer send');
 })().catch(error => { console.error(error); process.exitCode = 1; });
 """)
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node is unavailable")
+def test_tab_registration_retries_until_the_worker_records_it() -> None:
+  start = _SCRIPT.index("let recoveryTab = null;")
+  end = _SCRIPT.index("reportRecoveryTab(true);\nwindow.addEventListener('pageshow'")
+  _run_node(r"""
+const assert = require('node:assert/strict');
+let finishing = false;
+const crypto = { randomUUID: () => 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee' };
+const sent = [];
+const replies = [];
+let fetch = (url, init) => {
+  sent.push(JSON.parse(init.body));
+  const reply = replies.shift();
+  return reply === 'network' ? Promise.reject(new TypeError('offline'))
+    : Promise.resolve({ ok: reply === 'ok' });
+};
+const timers = [];
+const setTimeout = (callback, delay) => { timers.push({ callback, delay }); return timers.length; };
+const clearTimeout = () => {};
+const settle = () => new Promise(resolve => setImmediate(resolve));
+""" + _SCRIPT[start:end] + r"""
+(async () => {
+  replies.push('network', 'too_many', 'ok');
+  reportRecoveryTab(true);
+  await settle();
+  assert.equal(timers.length, 1, 'a failed registration is retried');
+  assert.equal(timers[0].delay, 2000);
+  timers.shift().callback();
+  await settle();
+  assert.equal(timers.length, 1, 'a refused registration is retried again');
+  assert.equal(timers[0].delay, 4000, 'with a growing delay');
+  timers.shift().callback();
+  await settle();
+  assert.equal(timers.length, 0, 'a recorded registration stops retrying');
+  assert.deepEqual(sent.map(body => body.present), [true, true, true]);
+  assert.equal(new Set(sent.map(body => body.tab)).size, 1, 'one id for the document');
+  replies.push('ok');
+  reportRecoveryTab(true);  // becoming visible re-sends the same registration
+  await settle();
+  assert.equal(sent.at(-1).tab, sent[0].tab);
+  replies.push('network');
+  reportRecoveryTab(false);
+  await settle();
+  assert.equal(sent.at(-1).present, false);
+  assert.equal(timers.length, 0, 'a departure is never retried');
+  assert.equal(recoveryTab, null);
+})().catch(error => { console.error(error); process.exit(1); });
+""")

@@ -1398,6 +1398,7 @@ function heartbeatVisibility() {
   clearInterval(heartbeatTimer);
   clearTimeout(targetRetryTimer);
   if (document.visibilityState === 'visible') {
+    if (recoveryTab) reportRecoveryTab(true);
     heartbeat();
     if (!targetReady) refreshTarget();
     heartbeatTimer = setInterval(heartbeat, 15000);
@@ -1411,21 +1412,39 @@ document.addEventListener('keydown', () => touchActivity());
 document.addEventListener('visibilitychange', heartbeatVisibility);
 // pagehide can also mean reload or navigation. A fresh document cancels
 // the worker’s short close grace, and visibility changes alone never close it.
+// A tab the worker never heard about would let another tab's departure end
+// Recovery under it, so registration is retried until the worker confirms
+// it, and repeated whenever the page becomes visible (both are idempotent).
 let recoveryTab = null;
+let recoveryTabRetry = null;
+let recoveryTabRetryDelay = 2000;
 function reportRecoveryTab(present) {
   if (finishing) return;
-  if (present) {
-    if (recoveryTab) return;
+  if (present && !recoveryTab) {
     recoveryTab = typeof crypto.randomUUID === 'function'
       ? crypto.randomUUID().replaceAll('-', '') : null;
   }
   if (!recoveryTab) return;
   const tab = recoveryTab;
-  if (!present) recoveryTab = null;
+  clearTimeout(recoveryTabRetry);
+  recoveryTabRetry = null;
+  if (!present) {
+    recoveryTab = null;
+    recoveryTabRetryDelay = 2000;
+  }
   void fetch('/api/session/tab', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ tab, present }), keepalive: true,
-  }).catch(() => { /* An undelivered departure keeps the server idle fallback. */ });
+  }).then(response => response.ok, () => false).then(ok => {
+    // An undelivered departure keeps the server idle fallback.
+    if (!present || recoveryTab !== tab || finishing) return;
+    if (ok) {
+      recoveryTabRetryDelay = 2000;
+      return;
+    }
+    recoveryTabRetry = setTimeout(() => reportRecoveryTab(true), recoveryTabRetryDelay);
+    recoveryTabRetryDelay = Math.min(recoveryTabRetryDelay * 2, 60000);
+  });
 }
 reportRecoveryTab(true);
 window.addEventListener('pageshow', event => {
