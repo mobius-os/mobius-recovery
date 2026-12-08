@@ -6,6 +6,7 @@ import asyncio
 import base64
 import json
 import logging
+import re
 import secrets
 import threading
 from contextlib import asynccontextmanager
@@ -378,6 +379,7 @@ def create_app(
       body = recovery_page(
         nonce, readiness_error=session.readiness_error,
         finishing=session.finishing,
+        session_id=session.session_id,
         idle_expires_at=session.exchange.idle_expires_at,
         expires_at=session.exchange.expires_at,
         idle_timeout_seconds=session.exchange.idle_timeout_seconds,
@@ -416,6 +418,7 @@ def create_app(
       session.readiness_error = "The recovery worker could not prepare the target connection."
     body = recovery_page(
       nonce, readiness_error=session.readiness_error,
+      session_id=session.session_id,
       idle_expires_at=session.exchange.idle_expires_at,
       expires_at=session.exchange.expires_at,
       idle_timeout_seconds=session.exchange.idle_timeout_seconds,
@@ -441,6 +444,17 @@ def create_app(
       "expires_at": session.exchange.expires_at.isoformat(),
       "idle_timeout_seconds": session.exchange.idle_timeout_seconds,
     }
+
+  @app.post("/api/session/tab")
+  async def tab_presence(request: Request):
+    _same_origin(request)
+    token, _session = await current(request)
+    payload = await _json_body(request, limit=256)
+    tab, present = payload.get("tab"), payload.get("present")
+    if not isinstance(tab, str) or not re.fullmatch(r"[a-f0-9]{32}", tab) or type(present) is not bool:
+      raise ProtocolError("invalid_request", "Invalid Recovery tab signal.", 400)
+    await asyncio.to_thread(sessions.tab_presence, token, tab, present=present)
+    return _security_headers(Response(status_code=204))
 
   @app.post("/api/session/activity")
   async def session_activity(request: Request):
@@ -503,6 +517,7 @@ def create_app(
           "role": message.role,
           "content": message.content,
           **({"name": message.name} if message.role == "tool" else {}),
+          **({"client_id": message.client_id} if message.client_id else {}),
         }
         for message in session.history()
       ]
@@ -525,12 +540,15 @@ def create_app(
     await touch_session(session)
     payload = await _json_body(request)
     message, provider = payload.get("message"), payload.get("provider")
+    client_id = payload.get("client_id")
     if not isinstance(message, str) or not isinstance(provider, str):
       raise ProtocolError("invalid_request", "Message and provider are required.", 400)
+    if client_id is not None and (not isinstance(client_id, str) or not 1 <= len(client_id) <= 64):
+      raise ProtocolError("invalid_request", "Invalid send attempt ID.", 400)
 
     async def events():
       iterator = stream_turn(
-        message, provider, session, providers, workspaces, turns
+        message, provider, session, providers, workspaces, turns, client_id=client_id,
       ).__aiter__()
       async for frame in _sse_events(iterator):
         yield frame

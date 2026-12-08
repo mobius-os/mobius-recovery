@@ -450,26 +450,27 @@ async def stream_turn(
   provider_auth: ProviderAuth,
   workspaces: SessionWorkspaces,
   turns: TurnCoordinator,
+  *,
+  client_id: str | None = None,
 ) -> AsyncIterator[dict]:
   if provider not in {"claude", "codex"}:
-    yield {"type": "error", "message": "Unsupported provider."}
-    yield {"type": "done"}
+    yield {"type": "rejected", "message": "Unsupported provider."}
     return
   if not message.strip() or len(message) > MAX_MESSAGE_CHARS:
-    yield {"type": "error", "message": "Message must be 1–32,000 characters."}
-    yield {"type": "done"}
+    yield {"type": "rejected", "message": "Message must be 1–32,000 characters."}
     return
   if not turns.claim_turn(provider):
-    yield {"type": "error", "message": "Another recovery turn is running."}
-    yield {"type": "done"}
+    yield {"type": "rejected", "message": "Another recovery turn is running."}
     return
-  if session.revoked or session.finishing:
-    yield {"type": "error", "message": "Recovery session expired."}
-    yield {"type": "done"}
-    turns.release_turn()
-    return
-  session.add_message("user", message.strip())
+  accepted = False
   try:
+    accepted = not session.finishing and session.add_message(
+      "user", message.strip(), client_id=client_id,
+    )
+    if not accepted:
+      yield {"type": "rejected", "message": "Recovery session expired."}
+      return
+    yield {"type": "accepted"}
     async for event in _spawn(
       provider, session, provider_auth, workspaces
     ):
@@ -481,6 +482,9 @@ async def stream_turn(
   finally:
     # A CLI can spawn a helper into a fresh process group and then exit. Do not
     # leave that helper with access to the still-live session broker.
-    await asyncio.to_thread(terminate_descendants)
-    turns.release_turn()
+    try:
+      if accepted:
+        await asyncio.to_thread(terminate_descendants)
+    finally:
+      turns.release_turn()
   yield {"type": "done"}
