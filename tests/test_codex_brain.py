@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import json
+from pathlib import Path
 
 import pytest
 
@@ -48,6 +50,7 @@ for line in sys.stdin:
     result = {"rateLimits": {"primary": {"usedPercent": 33, "windowDurationMins": 300}}}
   elif method == "thread/start":
     params = message["params"]
+    Path(SEEN_CWD).write_text(json.dumps({"process": os.getcwd(), "thread": params["cwd"]}))
     assert params["ephemeral"] is True
     assert params["model"] == "fixture-model"
     assert params["approvalPolicy"] == "never"
@@ -72,20 +75,51 @@ for line in sys.stdin:
 """
 
 
-def test_codex_probe_and_turn_use_a_clean_home_and_only_provider_reported_values(
-  tmp_path, monkeypatch,
-) -> None:
+def _install_fake_codex(tmp_path, monkeypatch) -> tuple[Path, Path, Path]:
   old_home = tmp_path / "old"
   old_home.mkdir()
   old_home.joinpath("auth.json").write_text("test-only login")
   old_home.joinpath("config.toml").write_text("should not be loaded")
   workspace = tmp_path / "workspace"
   workspace.mkdir()
+  seen_cwd = tmp_path / "seen-cwd.json"
   binary = tmp_path / "codex"
-  binary.write_text(FAKE_CODEX)
+  binary.write_text(FAKE_CODEX.replace("SEEN_CWD", repr(str(seen_cwd))))
   binary.chmod(0o700)
   monkeypatch.setattr(codex_brain, "CODEX_DIR", old_home)
   monkeypatch.setattr(codex_brain.shutil, "which", lambda name: str(binary))
+  return old_home, workspace, seen_cwd
+
+
+def test_codex_runs_in_the_read_only_package_dir_not_the_session_workspace(
+  tmp_path, monkeypatch,
+) -> None:
+  # Unlike Claude (`--safe-mode`), App Server has no single switch that stops
+  # loading AGENTS.md, `.codex/config.toml` and skills from its cwd, so a
+  # previous turn must not be able to write there. See _WORKER_CWD.
+  _, workspace, seen_cwd = _install_fake_codex(tmp_path, monkeypatch)
+  workspace.joinpath("AGENTS.md").write_text("planted by an earlier turn")
+  workspace.joinpath(".codex").mkdir()
+  workspace.joinpath(".codex", "config.toml").write_text('model = "planted"\n')
+
+  async def check() -> None:
+    providers = ProviderAuth()
+    async with open_codex(providers, providers.active_generation(), workspace, timeout=5) as client:
+      await start_codex_turn(client, "hello", "test instructions", "fixture-model", "xhigh")
+
+  asyncio.run(check())
+  package_dir = Path(codex_brain.__file__).resolve().parent
+  assert codex_brain._WORKER_CWD == package_dir
+  seen = json.loads(seen_cwd.read_text())
+  assert seen == {"process": str(package_dir), "thread": str(package_dir)}
+  for cwd in seen.values():
+    assert not Path(cwd).is_relative_to(workspace)
+
+
+def test_codex_probe_and_turn_use_a_clean_home_and_only_provider_reported_values(
+  tmp_path, monkeypatch,
+) -> None:
+  old_home, workspace, _ = _install_fake_codex(tmp_path, monkeypatch)
 
   async def check() -> None:
     providers = ProviderAuth()

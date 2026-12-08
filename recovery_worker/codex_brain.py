@@ -39,6 +39,14 @@ _UNUSED_NOTIFICATIONS = (
 # The image owns this directory, not the agent. A fresh home plus this cwd
 # keeps host/user/previous-turn config, rules, and instructions out of App
 # Server (which does not take exec's --ignore-user-config / --ignore-rules).
+# Claude runs in the writable session workspace because `--safe-mode` turns
+# off every cwd customization in one switch. App Server has no equivalent: in
+# the workspace it loads what an earlier turn could plant there, namely
+# AGENTS.md (project_doc_max_bytes=0 stops it), `.codex/config.toml` (and
+# hooks and rules), which thread/start auto-trusts for a writable sandbox, and
+# repo skills, which still reach the prompt with the first two turned off.
+# Checked on Codex 0.166 and 0.173. Keep this cwd unless one switch covers all
+# of these.
 _WORKER_CWD = Path(__file__).resolve().parent
 
 
