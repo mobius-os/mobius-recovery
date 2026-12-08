@@ -9,6 +9,7 @@ import logging
 import re
 import secrets
 import threading
+import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -18,8 +19,11 @@ import httpx
 from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
 
+from .brain import PROVIDERS, ProviderBrain
 from .broker import BROKER_SOCKET, CommandBroker
 from .chat import TurnCoordinator, stream_turn
+from .claude_brain import read_claude_usage, set_claude_options
+from .codex_brain import refresh_codex_brain
 from .config import WORKER_PROTOCOL_VERSION, Settings
 from .control import ControlClient
 from .pages import ASSETS, closed_page, launch_page, lost_page, recovery_page
@@ -436,6 +440,79 @@ def create_app(
     await interactive(request)
     return _security_headers(JSONResponse(await asyncio.to_thread(providers.status)))
 
+  def brain_provider(provider: str, session: RecoverySession) -> ProviderBrain:
+    if provider not in PROVIDERS:
+      raise ProtocolError("invalid_request", "Unsupported Recovery provider.", 400)
+    return session.brain.for_provider(provider)
+
+  @app.get("/api/brain/{provider}")
+  async def brain_options(provider: str, request: Request):
+    # Read-only brain access must not renew the idle deadline or need a
+    # successful SSH probe to show provider details.
+    _, session = await current(request)
+    if session.finishing or turns.finishing:
+      raise ProtocolError("finish_in_progress", "Recovery is already closing.", 409)
+    brain = brain_provider(provider, session)
+    generation = session.provider_generation
+    connected = (await asyncio.to_thread(providers.status))[provider]
+    if connected and generation is not None:
+      if provider == "claude":
+        set_claude_options(brain)
+        if brain.needs_usage() and not turns.snapshot()["active"]:
+          brain.checked_at = time.monotonic()
+          brain.usage = await asyncio.to_thread(read_claude_usage, providers, generation)
+      elif (
+        brain.needs_usage() and not turns.snapshot()["active"]
+        and not session.brain.codex_gate.locked()
+      ):
+        async with session.brain.codex_gate:
+          brain.checked_at = time.monotonic()
+          try:
+            workspace = workspaces.validate(session.workspace)
+            await refresh_codex_brain(brain, providers, generation, workspace)
+          except (OSError, ProtocolError):
+            brain.rate_limits = None
+            brain.usage = None
+    if session.revoked or session.finishing:
+      raise ProtocolError("auth_required", "Recovery session expired.", 401)
+    return _security_headers(JSONResponse(brain.options(connected=connected)))
+
+  @app.put("/api/brain/{provider}")
+  async def pick_brain_options(provider: str, request: Request):
+    _same_origin(request)
+    _, session = await current(request)
+    if session.finishing or turns.finishing:
+      raise ProtocolError("finish_in_progress", "Recovery is already closing.", 409)
+    brain = brain_provider(provider, session)
+    payload = await _json_body(request)
+    if "model" not in payload and "effort" not in payload:
+      raise ProtocolError("invalid_request", "A model or effort choice is required.", 400)
+    for field in ("model", "effort"):
+      if payload.get(field) is not None and not isinstance(payload[field], str):
+        raise ProtocolError("invalid_request", f"The {field} choice must be a string or null.", 400)
+    connected = (await asyncio.to_thread(providers.status))[provider]
+    if not connected or session.revoked:
+      raise ProtocolError("provider_auth_required", "Connect this provider before choosing its settings.", 401)
+    if session.finishing or turns.finishing:
+      raise ProtocolError("finish_in_progress", "Recovery is already closing.", 409)
+    if turns.snapshot()["active"]:
+      raise ProtocolError("turn_in_progress", "Change settings after the current turn finishes.", 409)
+    if provider == "claude":
+      set_claude_options(brain)
+    brain.select(
+      payload.get("model", brain.model), payload.get("effort", brain.effort),
+      keep_if_supported="effort" not in payload,
+    )
+    return _security_headers(JSONResponse({
+      "selected_model": brain.model, "selected_effort": brain.effort,
+    }))
+
+  @app.get("/api/brain-usage")
+  async def brain_usage(request: Request):
+    # This chat's local counters need neither provider auth nor an idle touch.
+    _, session = await current(request)
+    return _security_headers(JSONResponse(session.brain.chat_usage.snapshot()))
+
   async def touch_session(session: RecoverySession) -> dict:
     await asyncio.to_thread(control.activity, session.exchange)
     return {
@@ -494,6 +571,7 @@ def create_app(
     await touch_session(session)
     payload = await _json_body(request)
     await asyncio.to_thread(providers.claude_exchange, str(payload.get("code") or ""))
+    session.brain.claude = ProviderBrain()
     return _security_headers(JSONResponse({"status": "connected"}))
 
   @app.post("/api/providers/codex/start")
@@ -501,7 +579,10 @@ def create_app(
     _same_origin(request)
     _, session = await interactive(request)
     await touch_session(session)
-    return _security_headers(JSONResponse(await asyncio.to_thread(providers.codex_start)))
+    async with session.brain.codex_gate:
+      status = await asyncio.to_thread(providers.codex_start)
+      session.brain.codex = ProviderBrain()
+    return _security_headers(JSONResponse(status))
 
   @app.get("/api/providers/codex/status")
   async def codex_status(request: Request):

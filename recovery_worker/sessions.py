@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
+from .brain import Brain
 from .control import ControlClient, ExchangeResult
 from .protocol import ProtocolError
 
@@ -45,6 +46,7 @@ class RecoverySession:
   readiness_error: str | None = None
   provider_generation: int | None = None
   workspace: Path | None = None
+  brain: Brain = field(default_factory=Brain, repr=False)
   _history_chars: int = field(default=0, init=False, repr=False)
   _present_tabs: set[str] = field(default_factory=set, init=False, repr=False)
   _departed_tabs: deque[str] = field(

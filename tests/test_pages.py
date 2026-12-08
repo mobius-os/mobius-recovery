@@ -133,7 +133,7 @@ class Node {
       this.children.push(item);
     }
   }
-  replaceChildren() { this.children = []; }
+  replaceChildren(...items) { this.children = []; this.append(...items); }
   set textContent(value) { this.children = [String(value)]; }
   scrollIntoView() { globalThis.scrolls = (globalThis.scrolls || 0) + 1; }
 }
@@ -179,6 +179,170 @@ def _run_node(harness: str) -> None:
     ["node", "-e", harness], text=True, capture_output=True, check=False,
   )
   assert result.returncode == 0, result.stderr
+
+
+def test_composer_brain_is_a_non_submit_button_with_a_named_popover() -> None:
+  now = datetime.now(timezone.utc)
+  page = recovery_page(
+    "nonce", idle_expires_at=now + timedelta(minutes=20),
+    expires_at=now + timedelta(hours=1), idle_timeout_seconds=20 * 60,
+  )
+  trigger = page.index('id="brain-trigger" type="button"')
+  assert trigger < page.index('id="composer"') < page.index('id="message" rows=')
+  assert 'aria-controls="brain-panel" aria-expanded="false"' in page
+  assert 'id="brain-panel" role="dialog" aria-label="Chat options" tabindex="-1" hidden' in page
+  assert 'id="brain-usage-dialog" aria-labelledby="brain-usage-title"' in page
+  assert '<script nonce="nonce">' in page
+  assert "body: JSON.stringify({ message: text, provider, client_id: clientId })" in _SCRIPT
+  assert "updateBrainContext(provider, payload)" in _SCRIPT
+
+
+def _brain() -> str:
+  start = _SCRIPT.index("const brainProviders = new Map();")
+  end = _SCRIPT.index("function applyDeadlines(")
+  make_start = _SCRIPT.index("function make(tag, className)")
+  make_end = _SCRIPT.index("function safeHref(", make_start)
+  return _DOM_SHIM + r"""
+class Control extends Node {
+  constructor() {
+    super('control');
+    this.attributes = {};
+    this.handlers = {};
+    this.dataset = {};
+    this.style = {};
+    this.content = { cloneNode: () => new Control() };
+  }
+  get textContent() { return this.children.map(node => node.textContent ?? node).join(''); }
+  set textContent(value) { super.textContent = value; }
+  setAttribute(name, value) { this.attributes[name] = value; }
+  toggleAttribute(name, on) { this.attributes[name] = on; }
+  addEventListener(event, callback) { this.handlers[event] = callback; }
+  emit(event, data) { return this.handlers[event](data); }
+  focus() { document.activeElement = this; }
+  showModal() { this.open = true; }
+  close() { this.open = false; }
+  contains(child) {
+    return child === this || this.children.some(node => node instanceof Control && node.contains(child));
+  }
+  querySelectorAll(selector) {
+    return this.children.flatMap(node => node instanceof Control
+      ? [...(node.dataset.brainControl ? [node] : []), ...node.querySelectorAll(selector)] : []);
+  }
+  getBoundingClientRect() { return { top: 200, bottom: 248 }; }
+}
+document.createElement = () => new Control();
+document.body = document.activeElement = new Control();
+document.handlers = {};
+document.addEventListener = Control.prototype.addEventListener;
+const window = { addEventListener() {} };
+const selectors = new Map();
+const $ = selector => {
+  if (!selectors.has(selector)) selectors.set(selector, new Control());
+  return selectors.get(selector);
+};
+const radio = $('input[name=provider]:checked');
+radio.value = 'claude';
+$('#brain').append($('#brain-trigger'), $('#brain-panel'));
+$('#brain-panel').append($('#brain-models'));
+$('#brain-panel').hidden = true;
+let finishing = false, busy = false, providerReady = true;
+function setBusy() { renderBrainModelState(); }
+const requests = [];
+function api(path, options = {}) {
+  return new Promise((resolve, reject) => requests.push({ path, options, resolve, reject }));
+}
+const tick = () => new Promise(resolve => setImmediate(resolve));
+const connected = {
+  connected: true,
+  models: [
+    { id: 'small', label: 'Small', is_default: true, default_effort: 'low',
+      efforts: [{ id: 'low', label: 'Low' }, { id: 'high', label: 'High' }] },
+    { id: 'large', label: '<Large>' },
+  ],
+  selected_model: null, selected_effort: null,
+  usage: {
+    windows: [
+      { label: '5 hours', used_percent: 28, resets_at: '2026-12-01T16:30:00Z' },
+      { label: 'Weekly', used_percent: 62, resets_at: null },
+    ],
+  },
+  context: { used: 9234, maximum: null, model: 'small' },
+};
+const codexData = { connected: true, models: [{ id: 'nova', label: 'Nova', is_default: true }],
+  selected_model: null, selected_effort: null, usage: null, context: null };
+const usage = { input_tokens: 10000, output_tokens: 2000, reported_turns: 1, total_turns: 2 };
+""" + _SCRIPT[make_start:make_end] + _SCRIPT[start:end]
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node is unavailable")
+def test_brain_uses_the_chat_picker_layout_and_keeps_real_measurements() -> None:
+  _run_node(_brain() + r"""
+(async () => {
+  expect(requests.length, 0, 'no prefetch');
+  brainTrigger.emit('click');
+  expect(brainPanel.hidden, false, 'button opens the panel');
+  expect(brainTrigger.attributes['aria-expanded'], 'true', 'expanded is announced');
+  expect(document.activeElement, brainPanel, 'focus enters the panel');
+  expect(brainPanel.style.maxHeight, '184px', 'constrained above the trigger');
+  expect(requests.map(r => r.path).join('|'), '/api/brain/claude|/api/brain/codex|/api/brain-usage', 'one read per section');
+  expect(requests.every(r => !r.options.method), true, 'opening is read-only');
+  requests.shift().resolve(connected);
+  requests.shift().resolve(codexData);
+  requests.shift().resolve(usage);
+  await tick();
+  const legend = $('#brain-key').children;
+  expect(legend.map(row => row.textContent).join('|'), '28% 5-hour usage|62% 7-day usage|9.2k context · limit unknown', 'compact regular-chat legend');
+  expect(legend[0].title.startsWith('Resets '), true, 'literal reset supplied by the provider');
+  expect($('#brain-context-fill').attributes.height, '0', 'unknown limit stays unfilled');
+  expect($('#brain-models').children.map(row => row.children[0].children[1].children[0].children[0].textContent).join('|'),
+    'Small|Nova|<Large>', 'selected row and connected provider rows');
+  expect($('#brain-chat-usage-row').textContent, '12k tokens · partial', 'real usage coverage');
+  updateBrainContext('claude', { used: 8_000, maximum: 10_000, model: 'small' });
+  expect($('#brain-key').children[2].textContent, '8k/10k context', 'stream updates the legend');
+  expect(Number($('#brain-context-fill').attributes.height) > 0, true, 'known context fills right lobe');
+  document.handlers.keydown({ key: 'Escape', preventDefault() {} });
+  expect(brainPanel.hidden, true, 'Escape dismisses');
+  expect(document.activeElement, brainTrigger, 'Escape restores trigger focus');
+  $('#message').focus();
+  brainTrigger.emit('click');
+  expect(document.activeElement, $('#message'), 'opening does not blur the composer');
+  document.handlers.pointerdown({ target: document.body });
+  expect(brainPanel.hidden, true, 'outside pointer dismisses');
+})();
+""")
+  assert "if (!event.target.closest('#brain,#brain-usage-dialog," in _SCRIPT
+  assert "closest('#brain,#brain-usage-dialog')) touchActivity()" in _SCRIPT
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node is unavailable")
+def test_picker_saves_the_real_model_and_effort_and_ignores_stale_reads() -> None:
+  _run_node(_brain() + r"""
+(async () => {
+  brainFor().data = connected;
+  brainPanel.hidden = false;
+  renderBrain();
+  const old = readProviderBrain('claude');
+  const stale = requests.shift();
+  const write = saveBrainChoice('claude', { effort: 'high' });
+  const put = requests.shift();
+  expect(put.options.method, 'PUT', 'effort is persisted');
+  expect(put.options.body, '{"effort":"high"}', 'effort belongs to its provider');
+  expect(brainSettingsBusy(), true, 'send waits for the choice to save');
+  put.resolve({ selected_model: null, selected_effort: 'high' });
+  await write;
+  stale.resolve(connected);
+  await old;
+  expect(brainFor().data.selected_effort, 'high', 'old reads cannot undo a saved choice');
+  const model = saveBrainChoice('claude', { model: 'large' });
+  const failed = requests.shift();
+  expect(failed.options.body, '{"model":"large"}', 'a row selects the model');
+  failed.reject(new Error('Offline'));
+  await model;
+  expect(brainFor().data.selected_model, null, 'failed choice keeps the confirmed model');
+  expect($('#brain-model-state').textContent, 'Could not save. Try again.', 'retry is explained');
+  expect(brainSettingsBusy(), false, 'failed save releases the composer');
+})();
+""")
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="Node is unavailable")
@@ -293,6 +457,9 @@ function refreshProviders() {}
 function redirectLost(error) { return error?.status === 401; }
 function heartbeat() {}
 async function loadHistory() {}
+function brainSettingsBusy() { return false; }
+function refreshOpenBrain() {}
+function updateBrainContext() {}
 const key = (overrides = {}) => ({ key: 'Enter', prevented: false,
   preventDefault() { this.prevented = true; }, ...overrides });
 const submit = () => handlers.submit({ preventDefault() {} });
