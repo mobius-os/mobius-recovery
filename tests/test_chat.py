@@ -223,6 +223,7 @@ for data in (
     )]
 
   assert asyncio.run(events("claude")) == [
+    {"type": "accepted"},
     {"type": "context", "used": 150, "maximum": None, "model": "claude-opus"},
     {"type": "text", "content": "Fixture reply"},
     {"type": "context", "used": 150, "maximum": 1000, "model": "claude-opus"},
@@ -235,6 +236,7 @@ for data in (
   }
 
   assert asyncio.run(events("codex")) == [
+    {"type": "accepted"},
     {"type": "context", "used": 100, "maximum": 1000, "model": "fixture-model"},
     {"type": "context", "used": 90, "maximum": 1000, "model": "fixture-model"},
     {"type": "done"},
@@ -247,7 +249,9 @@ for data in (
   # contribute no tokens; only the accepted turn changes coverage.
   turn_status = "failed"
   assert asyncio.run(events("codex"))[-2]["type"] == "error"
-  assert asyncio.run(events("codex", " "))[-2]["type"] == "error"
+  assert asyncio.run(events("codex", " ")) == [
+    {"type": "rejected", "message": "Message must be 1–32,000 characters."},
+  ]
   assert session.brain.chat_usage.snapshot() == {
     "input_tokens": 1170, "output_tokens": 65, "reported_turns": 2, "total_turns": 3,
   }

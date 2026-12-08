@@ -12,6 +12,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 import recovery_worker.app as app_module
+import recovery_worker.chat as chat_module
 from recovery_worker.broker import CommandBroker, broker_request
 from recovery_worker.chat import TurnCoordinator
 from recovery_worker.app import create_app
@@ -259,6 +260,118 @@ def test_activity_renewal_is_capability_scoped_and_updates_deadlines() -> None:
   assert exchange.expires_at == absolute
 
 
+def test_last_tab_departure_finishes_after_grace_but_reload_keeps_access(monkeypatch) -> None:
+
+  from recovery_worker import sessions as session_module
+
+  class Timer:
+    timers = []
+
+    def __init__(self, _delay, callback, args=()):
+      self.callback = callback
+      self.args = args
+      self.cancelled = False
+      self.timers.append(self)
+
+    def start(self):
+      pass
+
+    def cancel(self):
+      self.cancelled = True
+
+    def fire(self):
+      # A cancelled timer may already have begun invoking its callback.
+      self.callback(*self.args)
+
+  monkeypatch.setattr(session_module.threading, "Timer", Timer)
+  events = []
+
+  class FakeControl:
+    def exchange(self, _code, _instance):
+      return exchange_result()
+
+    def acknowledge(self, _session):
+      pass
+
+    def finish(self, _session):
+      events.append("finish")
+      return {"status": "finished"}
+
+  store = SessionStore(
+    control=FakeControl(), instance_id="mob_instance-1",
+    on_finish_accepted=lambda _: events.append("quiesce"),
+  )
+  token, recovery = store.start("one-time", "mob_instance-1")
+  idle = recovery.exchange.idle_expires_at
+  store.tab_presence(token, "first", present=True)
+  store.tab_presence(token, "second", present=True)
+  store.tab_presence(token, "first", present=False)
+  assert len(Timer.timers) == 1  # Only the absolute expiry timer.
+  store.tab_presence(token, "second", present=False)
+  old_timer = Timer.timers[-1]
+  assert old_timer.callback.__name__ == "_finish_departed"
+  store.tab_presence(token, "reloaded", present=True)
+  assert old_timer.cancelled
+  old_timer.fire()
+  assert events == []
+  assert recovery.exchange.idle_expires_at == idle
+
+  store.tab_presence(token, "reloaded", present=False)
+  end_timer = Timer.timers[-1]
+  store.tab_presence(token, "reloaded", present=True)  # Delayed old document.
+  end_timer.fire()
+  assert events == ["quiesce", "finish"]
+  assert store.get(token) is None
+  end_timer.fire()
+  assert events == ["quiesce", "finish"]
+
+
+def test_browser_tab_reports_are_authenticated_origin_scoped_and_do_not_renew_idle(
+  tmp_path, monkeypatch,
+) -> None:
+  payload = exchange_payload()
+  paths = []
+
+  def transport(request: httpx.Request) -> httpx.Response:
+    paths.append(request.url.path)
+    deadlines = {key: payload[key] for key in ("idle_expires_at", "expires_at")}
+    if request.url.path == "/recovery/exchange":
+      return httpx.Response(200, json=payload)
+    if request.url.path == "/recovery/exchange/ack":
+      return httpx.Response(200, json={"status": "acknowledged", **deadlines})
+    if request.url.path == "/internal/recovery/exec":
+      return httpx.Response(200, json={"stdout_base64": "MAo=", "stderr_base64": "",
+        "exit_code": 0, **deadlines})
+    raise AssertionError(request.url.path)
+
+  monkeypatch.setattr(app_module, "harden_process", lambda: None)
+  app = create_app(
+    settings(), control_transport=httpx.MockTransport(transport),
+    broker_path=tmp_path / "broker" / "command.sock",
+  )
+  origin = {"Origin": "https://worker.example", "Sec-Fetch-Site": "same-origin"}
+  tab = {"tab": "a" * 32, "present": True}
+  with TestClient(app, base_url="https://worker.example") as client:
+    assert client.post("/api/session/tab", headers=origin, json=tab).status_code == 401
+    assert client.post(
+      "/session/start", data={"code": "one-time", "instance_id": "mob_instance-1"},
+      headers={"Origin": ORIGIN, "Sec-Fetch-Site": "cross-site"},
+    ).status_code == 200
+    before = len(paths)
+    assert client.post("/api/session/tab", json=tab).status_code == 403
+    assert client.post("/api/session/tab", headers=origin, json={
+      **tab, "present": "true",
+    }).status_code == 400
+    assert client.post("/api/session/tab", headers=origin, json=tab).status_code == 204
+    assert client.post("/api/session/tab", headers=origin, json={
+      **tab, "present": False,
+    }).status_code == 204
+    assert client.post("/api/session/tab", headers=origin, json={
+      **tab, "tab": "b" * 32,
+    }).status_code == 204
+    assert len(paths) == before
+
+
 def test_control_rejects_an_idle_deadline_past_the_absolute_cap() -> None:
   payload = exchange_payload()
   payload["idle_expires_at"] = (
@@ -331,6 +444,58 @@ def test_history_and_turn_status_restore_workspace_state(
       },
     ]
     app.state.turns.release_turn()
+
+
+def test_chat_stream_distinguishes_busy_rejection_from_accepted_turn(
+  tmp_path, monkeypatch,
+) -> None:
+  payload = exchange_payload()
+
+  def transport(request: httpx.Request) -> httpx.Response:
+    if request.url.path in ("/recovery/exchange", "/recovery/exchange/ack", "/recovery/activity"):
+      return httpx.Response(200, json={**payload, "status": "active"})
+    raise AssertionError(request.url.path)
+
+  async def fake_provider(session, _auth, _workspaces, _turn_usage):
+    assert session.history()[-1].client_id == "accepted-attempt"
+    yield {"type": "text", "content": "Stub response."}
+
+  monkeypatch.setattr(chat_module, "_spawn_codex", fake_provider)
+  monkeypatch.setattr(chat_module, "terminate_descendants", lambda: None)
+  monkeypatch.setattr(app_module, "harden_process", lambda: None)
+  monkeypatch.setattr(app_module.RecoveryRuntime, "activate", lambda *_: None)
+  monkeypatch.setattr(app_module, "_target_ready", lambda *_: {})
+  app = create_app(
+    settings(),
+    control_transport=httpx.MockTransport(transport),
+    broker_path=tmp_path / "broker" / "command.sock",
+  )
+
+  def send(client, attempt):
+    response = client.post(
+      "/api/chat/stream",
+      json={"message": "Check the service.", "provider": "codex", "client_id": attempt},
+      headers={"Origin": "https://worker.example", "Sec-Fetch-Site": "same-origin"},
+    )
+    assert response.status_code == 200
+    return [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: ")]
+
+  with TestClient(app, base_url="https://worker.example") as client:
+    started = client.post(
+      "/session/start",
+      data={"code": "one-time", "instance_id": "mob_instance-1"},
+      headers={"Origin": ORIGIN, "Sec-Fetch-Site": "cross-site"},
+    )
+    assert started.status_code == 200
+    assert app.state.turns.claim_turn("codex")
+    assert [event["type"] for event in send(client, "rejected-attempt")] == ["rejected"]
+    assert client.get("/api/history").json()["messages"] == []
+    app.state.turns.release_turn()
+
+    assert [event["type"] for event in send(client, "accepted-attempt")] == ["accepted", "text", "done"]
+    assert client.get("/api/history").json()["messages"] == [
+      {"role": "user", "content": "Check the service.", "client_id": "accepted-attempt"},
+    ]
 
 
 def test_failed_post_exchange_probe_keeps_a_closable_browser_session(

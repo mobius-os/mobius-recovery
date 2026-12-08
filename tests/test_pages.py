@@ -164,7 +164,14 @@ function expect(actual, expected, name) {
 def _renderer() -> str:
   start = _SCRIPT.index("const LIST_ITEM = ")
   end = _SCRIPT.index("function addMessage(")
-  return _DOM_SHIM + _SCRIPT[start:end]
+  scroll_start = _SCRIPT.index("const transcriptUsesPageScroll = ")
+  scroll_end = _SCRIPT.index("// Assistant prose")
+  return _DOM_SHIM + r"""
+let mobile = false;
+const matchMedia = () => ({ get matches() { return mobile; } });
+const messages = { scrollHeight: 1000, clientHeight: 400, scrollTop: 600 };
+document.scrollingElement = { ...messages };
+""" + _SCRIPT[scroll_start:scroll_end] + _SCRIPT[start:end]
 
 
 def _run_node(harness: str) -> None:
@@ -186,7 +193,7 @@ def test_composer_brain_is_a_non_submit_button_with_a_named_popover() -> None:
   assert 'id="brain-panel" role="dialog" aria-label="Chat options" tabindex="-1" hidden' in page
   assert 'id="brain-usage-dialog" aria-labelledby="brain-usage-title"' in page
   assert '<script nonce="nonce">' in page
-  assert "body: JSON.stringify({ message: text, provider })" in _SCRIPT
+  assert "body: JSON.stringify({ message: text, provider, client_id: clientId })" in _SCRIPT
   assert "updateBrainContext(provider, payload)" in _SCRIPT
 
 
@@ -394,14 +401,258 @@ globalThis.requestAnimationFrame = callback => frames.push(callback);
 const message = new Node('div');
 const content = new Node('div');
 message.append(content);
+messages.scrollTop = 590;
 for (const delta of ['Hello ', '**wor', 'ld** and', ' **more']) appendAssistant(content, delta);
 expect(String(frames.length), '1', 'one frame scheduled for many deltas');
 expect(String(content.children.length), '0', 'nothing rendered before the frame');
 frames.shift()();
-expect(String(globalThis.scrolls), '1', 'one scroll per frame');
+expect(messages.scrollTop, 1000, 'near-tail transcript follows rendered text');
 expect(serialise(content), '<div><p .md-paragraph>Hello <strong>world</strong> and **more</p></div>', 'rendered the whole text');
 appendAssistant(content, '**');
 expect(String(frames.length), '1', 'a later delta schedules a new frame');
+messages.scrollTop = 300;
 frames.shift()();
+expect(messages.scrollTop, 300, 'scrolling up before the frame cancels follow');
 expect(serialise(content).includes('<strong>more</strong>') ? 'ok' : serialise(content), 'ok', 'later delta rendered');
+mobile = true;
+const page = document.scrollingElement;
+page.scrollTop = 590;
+appendAssistant(content, ' mobile text');
+frames.shift()();
+expect(page.scrollTop, page.scrollHeight, 'mobile follows the page scrollport');
+expect(messages.scrollTop, 300, 'mobile does not scroll the desktop transcript');
+""")
+
+
+_COMPOSER_SHIM = r"""
+const handlers = {};
+const input = { value: '', style: {}, scrollHeight: 40, setSelectionRange() {},
+  addEventListener(type, cb) { handlers[type] = cb; }, focus() {} };
+const form = { requests: 0, requestSubmit() { this.requests++; },
+  addEventListener(type, cb) { handlers[type] = cb; } };
+const status = { textContent: '' };
+const $ = selector => ({ '#message': input, '#composer': form, '#send-status': status,
+  'input[name=provider]:checked': { value: 'claude' } }[selector]);
+const initialSession = { chatScope: 'recovery-test' };
+const storage = new Map();
+const sessionStorage = {
+  getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value),
+  removeItem: key => storage.delete(key),
+};
+let busy = false, finishing = false, targetReady = true, providerReady = true;
+let touch = false;
+const matchMedia = () => ({ get matches() { return touch; } });
+const crypto = { getRandomValues: bytes => bytes.fill(7) };
+let fetch = () => { throw Error('unexpected fetch'); };
+const transcript = [];
+function setBusy(value) { busy = value; }
+function transcriptEndPosition() { return () => {}; }
+function addMessage(role, text, isError) { transcript.push({ role, text, isError }); }
+function addTool() {}
+function appendAssistant() {}
+function startAgentActivity() {}
+function stopAgentActivity() {}
+function settleActivity() {}
+function refreshProviders() {}
+function redirectLost(error) { return error?.status === 401; }
+function heartbeat() {}
+async function loadHistory() {}
+function brainSettingsBusy() { return false; }
+function refreshOpenBrain() {}
+function updateBrainContext() {}
+const key = (overrides = {}) => ({ key: 'Enter', prevented: false,
+  preventDefault() { this.prevented = true; }, ...overrides });
+const submit = () => handlers.submit({ preventDefault() {} });
+function sse(...frames) {
+  const body = frames.map(frame => `data: ${JSON.stringify(frame)}\n\n`).join('');
+  const chunks = [new TextEncoder().encode(body)];
+  return { ok: true, body: { getReader: () => ({
+    read: async () => chunks.length ? { value: chunks.shift() } : { done: true },
+    cancel: async () => {},
+    releaseLock() {},
+  }) } };
+}
+"""
+
+
+def _composer() -> str:
+  start = _SCRIPT.index("function fitComposer()")
+  end = _SCRIPT.index("$('#finish').onclick")
+  return _DOM_SHIM + _COMPOSER_SHIM + _SCRIPT[start:end]
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node is unavailable")
+def test_composer_enter_respects_ime_touch_and_send_readiness() -> None:
+  _run_node(_composer() + r"""
+input.value = 'draft';
+for (const options of [{ isComposing: true }, { keyCode: 229 }, { shiftKey: true }, { repeat: true }]) {
+  const event = key(options);
+  handlers.keydown(event);
+  expect(event.prevented, false, JSON.stringify(options));
+}
+touch = true;
+const nativeNewline = key();
+handlers.keydown(nativeNewline);
+expect(nativeNewline.prevented, false, 'plain Enter is a newline on touch');
+handlers.keydown(key({ ctrlKey: true }));
+expect(form.requests, 1, 'Ctrl+Enter sends on touch');
+touch = false;
+handlers.keydown(key());
+expect(form.requests, 2, 'Enter sends on desktop');
+providerReady = false;
+handlers.keydown(key());
+expect(form.requests, 2, 'Enter cannot bypass the disabled Send button');
+submit().then(() => expect(input.value, 'draft', 'form also fails closed'));
+""")
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node is unavailable")
+def test_composer_preserves_raw_draft_until_server_accepts() -> None:
+  _run_node(_composer() + r"""
+(async () => {
+  const draft = '  multiline\n draft  ';
+  input.value = draft;
+  handlers.input();
+  input.value = '';
+  restoreComposer();
+  expect(input.value, draft, 'refresh restores exact composition');
+  fetch = async () => sse({ type: 'rejected', message: 'Another recovery turn is running.' });
+  await submit();
+  expect(input.value, draft, 'SSE rejection keeps raw draft');
+  expect(transcript.length, 0, 'SSE rejection leaves no phantom user row');
+  expect(status.textContent, 'Another recovery turn is running.', 'rejection is near the composer');
+  fetch = async () => ({ ok: false, status: 413, json: async () => ({
+    error: { code: 'request_too_large', message: 'Request is too large.' },
+  }) });
+  await submit();
+  expect(input.value, draft, 'HTTP rejection keeps the draft too');
+  expect(status.textContent, 'Request is too large.', 'HTTP error remains actionable');
+  fetch = async () => { throw Error('network offline'); };
+  await submit();
+  expect(input.value, draft, 'offline send keeps raw draft');
+  expect(transcript.length, 0, 'no speculative row for unknown delivery');
+  expect(status.textContent.includes('Couldn’t confirm'), true, 'unknown delivery is labeled');
+  fetch = async () => sse({ type: 'accepted' }, { type: 'text', content: 'partial' });
+  await submit();
+  expect(input.value, '', 'acknowledgement retires draft');
+  expect(transcript[0]?.text, draft.trim(), 'accepted user message is shown once');
+  expect(status.textContent.includes('interrupted'), true, 'partial EOF is not completion');
+  restoreComposer();
+  expect(input.value, '', 'accepted draft stays cleared on refresh');
+})().catch(error => { console.error(error); process.exitCode = 1; });
+""")
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node is unavailable")
+def test_reload_accepts_only_matching_attempt_and_not_an_equal_prompt() -> None:
+  _run_node(_composer() + r"""
+(async () => {
+  input.value = 'repeat this text';
+  handlers.input();
+  fetch = async () => sse(); // No acknowledgement received.
+  await submit();
+  const attempt = pendingSendId;
+  expect(typeof attempt, 'string', 'unconfirmed attempt is retained');
+  pendingSendId = null;
+  input.value = '';
+  restoreComposer();
+  expect(input.value, 'repeat this text', 'unconfirmed draft survives reload');
+  confirmFromHistory([{ role: 'user', content: input.value, client_id: 'different' }]);
+  expect(pendingSendId, attempt, 'same prompt is not evidence this attempt was accepted');
+  confirmFromHistory([{ role: 'user', content: input.value, client_id: attempt }]);
+  expect(input.value, '', 'recorded attempt retires only its exact draft');
+  input.value = 'session-only draft';
+  handlers.input();
+  initialSession.chatScope = 'different-recovery';
+  input.value = '';
+  restoreComposer();
+  expect(input.value, '', 'different session never restores previous draft');
+  expect(storage.size, 0, 'old scope is discarded');
+})().catch(error => { console.error(error); process.exitCode = 1; });
+""")
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node is unavailable")
+def test_history_refresh_restores_reader_offset_and_skips_stale_reads() -> None:
+  start = _SCRIPT.index("async function loadHistory(")
+  end = _SCRIPT.index("async function heartbeat()")
+  _run_node(_renderer() + _SCRIPT[start:end] + r"""
+let empty = null, activity = null, sendGeneration = 0;
+const rows = [];
+let resolveHistory;
+function api() { return new Promise(resolve => { resolveHistory = resolve; }); }
+function confirmFromHistory() {}
+function settleActivity() {}
+function redirectLost(error) { throw error; }
+function addMessage(role, text, isError, history) {
+  expect(history, true, 'feed history as a single render');
+  rows.push({ role, text });
+  messages.scrollHeight += 180;
+}
+messages.replaceChildren = () => { messages.scrollTop = 0; rows.length = 0; };
+const history = { messages: [{ role: 'assistant', content: 'new response' }] };
+(async () => {
+  messages.scrollTop = 300;
+  const refresh = loadHistory(true);
+  resolveHistory(history);
+  await refresh;
+  expect(messages.scrollTop, 300, 're-render preserves position up-thread');
+  expect(rows.length, 1, 'fresh transcript is rendered');
+  const stale = loadHistory(true);
+  sendGeneration++;
+  rows.push({ role: 'user', text: 'a newer send' });
+  resolveHistory(history);
+  await stale;
+  expect(rows.at(-1).text, 'a newer send', 'late history response cannot erase newer send');
+})().catch(error => { console.error(error); process.exitCode = 1; });
+""")
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node is unavailable")
+def test_tab_registration_retries_until_the_worker_records_it() -> None:
+  start = _SCRIPT.index("let recoveryTab = null;")
+  end = _SCRIPT.index("reportRecoveryTab(true);\nwindow.addEventListener('pageshow'")
+  _run_node(r"""
+const assert = require('node:assert/strict');
+let finishing = false;
+const crypto = { randomUUID: () => 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee' };
+const sent = [];
+const replies = [];
+let fetch = (url, init) => {
+  sent.push(JSON.parse(init.body));
+  const reply = replies.shift();
+  return reply === 'network' ? Promise.reject(new TypeError('offline'))
+    : Promise.resolve({ ok: reply === 'ok' });
+};
+const timers = [];
+const setTimeout = (callback, delay) => { timers.push({ callback, delay }); return timers.length; };
+const clearTimeout = () => {};
+const settle = () => new Promise(resolve => setImmediate(resolve));
+""" + _SCRIPT[start:end] + r"""
+(async () => {
+  replies.push('network', 'too_many', 'ok');
+  reportRecoveryTab(true);
+  await settle();
+  assert.equal(timers.length, 1, 'a failed registration is retried');
+  assert.equal(timers[0].delay, 2000);
+  timers.shift().callback();
+  await settle();
+  assert.equal(timers.length, 1, 'a refused registration is retried again');
+  assert.equal(timers[0].delay, 4000, 'with a growing delay');
+  timers.shift().callback();
+  await settle();
+  assert.equal(timers.length, 0, 'a recorded registration stops retrying');
+  assert.deepEqual(sent.map(body => body.present), [true, true, true]);
+  assert.equal(new Set(sent.map(body => body.tab)).size, 1, 'one id for the document');
+  replies.push('ok');
+  reportRecoveryTab(true);  // becoming visible re-sends the same registration
+  await settle();
+  assert.equal(sent.at(-1).tab, sent[0].tab);
+  replies.push('network');
+  reportRecoveryTab(false);
+  await settle();
+  assert.equal(sent.at(-1).present, false);
+  assert.equal(timers.length, 0, 'a departure is never retried');
+  assert.equal(recoveryTab, null);
+})().catch(error => { console.error(error); process.exit(1); });
 """)

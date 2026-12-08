@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import logging
 import secrets
 import threading
 import time
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -23,6 +25,9 @@ START_ATTEMPT_REFILL_SECONDS = 30.0
 MAX_HISTORY_MESSAGES = 100
 MAX_HISTORY_CHARS = 256_000
 MAX_STORED_MESSAGE_CHARS = 64_000
+TAB_CLOSE_GRACE_SECONDS = 8.0
+MAX_TRACKED_TABS = 32
+LOGGER = logging.getLogger(__name__)
 
 
 @dataclass
@@ -30,6 +35,7 @@ class Message:
   role: str
   content: str
   name: str = ""
+  client_id: str | None = None
 
 
 @dataclass
@@ -42,6 +48,12 @@ class RecoverySession:
   workspace: Path | None = None
   brain: Brain = field(default_factory=Brain, repr=False)
   _history_chars: int = field(default=0, init=False, repr=False)
+  _present_tabs: set[str] = field(default_factory=set, init=False, repr=False)
+  _departed_tabs: deque[str] = field(
+    default_factory=lambda: deque(maxlen=MAX_TRACKED_TABS), init=False, repr=False
+  )
+  _departure_timer: threading.Timer | None = field(default=None, init=False, repr=False)
+  _departure_marker: object | None = field(default=None, init=False, repr=False)
   _messages_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
   _revoked: bool = field(default=False, init=False, repr=False)
   _revoke_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
@@ -58,19 +70,22 @@ class RecoverySession:
     with self._revoke_lock:
       return self._revoked
 
-  def add_message(self, role: str, content: str, *, name: str = "") -> None:
+  def add_message(
+    self, role: str, content: str, *, name: str = "", client_id: str | None = None,
+  ) -> bool:
     bounded = content[-MAX_STORED_MESSAGE_CHARS:]
     bounded_name = name.strip()[:80]
     with self._revoke_lock:
       if self._revoked:
-        return
+        return False
       with self._messages_lock:
         self.messages.append(Message(
-          role=role, content=bounded, name=bounded_name,
+          role=role, content=bounded, name=bounded_name, client_id=client_id,
         ))
         self._history_chars += len(bounded)
         while len(self.messages) > MAX_HISTORY_MESSAGES or self._history_chars > MAX_HISTORY_CHARS:
           self._history_chars -= len(self.messages.pop(0).content)
+      return True
 
   def add_tool(self, name: str, detail: str) -> None:
     """Keep visible tool chronology without feeding tool metadata to the model."""
@@ -184,6 +199,8 @@ class SessionStore:
     return browser_token, session
 
   def _revoke(self, session: RecoverySession, reason: str) -> None:
+    with self._lock:
+      self._cancel_departure_locked(session)
     session.revoke()
     if self._on_revoke:
       self._on_revoke(session, reason)
@@ -232,15 +249,74 @@ class SessionStore:
     for session in sessions:
       self._revoke(session, "shutdown")
 
+  @staticmethod
+  def _cancel_departure_locked(session: RecoverySession) -> None:
+    if session._departure_timer is not None:
+      session._departure_timer.cancel()
+      session._departure_timer = None
+    session._departure_marker = None
+
+  def tab_presence(self, browser_token: str, tab: str, *, present: bool) -> None:
+    """Track document lifetimes without renewing the Recovery idle deadline."""
+    digest = self._digest(browser_token)
+    with self._lock:
+      session = self._sessions.get(digest)
+      if session is None or session.revoked or session.finishing:
+        return
+      if tab in session._departed_tabs:
+        # Keepalive requests may arrive before the first registration.
+        return
+      if present:
+        if len(session._present_tabs) >= MAX_TRACKED_TABS and tab not in session._present_tabs:
+          raise ProtocolError("too_many_tabs", "Too many open Recovery tabs.", 429)
+        session._present_tabs.add(tab)
+        self._cancel_departure_locked(session)
+        return
+      session._present_tabs.discard(tab)
+      session._departed_tabs.append(tab)
+      if session._present_tabs or session._departure_timer is not None:
+        return
+      marker = session._departure_marker = object()
+      timer = threading.Timer(
+        TAB_CLOSE_GRACE_SECONDS, self._finish_departed, args=(digest, session, marker)
+      )
+      timer.daemon = True
+      session._departure_timer = timer
+      timer.start()
+
+  def _finish_departed(self, digest: str, session: RecoverySession, marker: object) -> None:
+    with self._lock:
+      if (
+        self._sessions.get(digest) is not session
+        or session._departure_marker is not marker
+        or session._present_tabs or session.finishing
+      ):
+        return
+      first = self._accept_finish_locked(session)
+    try:
+      self._finish_session(digest, session, first=first)
+    except ProtocolError as exc:
+      # Access is already quiesced. The launcher expiry is still responsible
+      # for removing a worker if the control plane could not confirm finish.
+      LOGGER.warning("Recovery tab departure could not confirm cleanup: %s", exc.code)
+
+  def _accept_finish_locked(self, session: RecoverySession) -> bool:
+    self._cancel_departure_locked(session)
+    with session._finish_lock:
+      first = not session._finishing
+      session._finishing = True
+    return first
+
   def begin_finish(self, browser_token: str) -> dict:
     digest = self._digest(browser_token)
     with self._lock:
       session = self._sessions.get(digest)
-    if not session:
-      raise ProtocolError("auth_failed", "Recovery session expired.", 401)
-    with session._finish_lock:
-      first = not session._finishing
-      session._finishing = True
+      if not session:
+        raise ProtocolError("auth_failed", "Recovery session expired.", 401)
+      first = self._accept_finish_locked(session)
+    return self._finish_session(digest, session, first=first)
+
+  def _finish_session(self, digest: str, session: RecoverySession, *, first: bool) -> dict:
     if first and self._on_finish_accepted:
       self._on_finish_accepted(session)
     result = self._control.finish(session.exchange)

@@ -503,29 +503,30 @@ async def stream_turn(
   provider_auth: ProviderAuth,
   workspaces: SessionWorkspaces,
   turns: TurnCoordinator,
+  *,
+  client_id: str | None = None,
 ) -> AsyncIterator[dict]:
   if provider not in PROVIDERS:
-    yield {"type": "error", "message": "Unsupported provider."}
-    yield {"type": "done"}
+    yield {"type": "rejected", "message": "Unsupported provider."}
     return
   if not message.strip() or len(message) > MAX_MESSAGE_CHARS:
-    yield {"type": "error", "message": "Message must be 1–32,000 characters."}
-    yield {"type": "done"}
+    yield {"type": "rejected", "message": "Message must be 1–32,000 characters."}
     return
   if not turns.claim_turn(provider):
-    yield {"type": "error", "message": "Another recovery turn is running."}
-    yield {"type": "done"}
+    yield {"type": "rejected", "message": "Another recovery turn is running."}
     return
-  if session.revoked or session.finishing:
-    yield {"type": "error", "message": "Recovery session expired."}
-    yield {"type": "done"}
-    turns.release_turn()
-    return
-  session.add_message("user", message.strip())
+  accepted = False
   usage = session.brain.chat_usage
-  usage.total_turns += 1
   turn_usage = _TurnUsage()
   try:
+    accepted = not session.finishing and session.add_message(
+      "user", message.strip(), client_id=client_id,
+    )
+    if not accepted:
+      yield {"type": "rejected", "message": "Recovery session expired."}
+      return
+    usage.total_turns += 1
+    yield {"type": "accepted"}
     async with session.brain.codex_gate:
       spawn = _spawn_claude if provider == "claude" else _spawn_codex
       async for event in spawn(session, provider_auth, workspaces, turn_usage):
@@ -541,6 +542,9 @@ async def stream_turn(
       usage.report(turn_usage.reported)
     # A CLI can spawn a helper into a fresh process group and then exit. Do not
     # leave that helper with access to the still-live session broker.
-    await asyncio.to_thread(terminate_descendants)
-    turns.release_turn()
+    try:
+      if accepted:
+        await asyncio.to_thread(terminate_descendants)
+    finally:
+      turns.release_turn()
   yield {"type": "done"}
