@@ -226,7 +226,7 @@ label { display: block; margin-bottom: 8px; font-size: 13px; font-weight: 500; }
 .agent-activity small { margin-left: 6px; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; opacity: .8; }
 .spinner { flex: none; width: 12px; height: 12px; margin-top: 4px; border: 1.5px solid var(--border); border-top-color: var(--accent); border-radius: 50%; animation: spin .75s linear infinite; }
 .composer-wrap { padding: 12px max(16px, calc((100% - 760px) / 2)) max(20px, env(safe-area-inset-bottom)); background: linear-gradient(transparent, var(--bg) 30%); }
-.composer-wrap { display: flex; align-items: flex-end; gap: 8px; }
+.composer-wrap { display: flex; flex-wrap: wrap; align-content: flex-end; align-items: flex-end; gap: 8px; }
 .composer {
   flex: 1; min-width: 0; display: flex; align-items: flex-end; gap: 6px; padding: 4px;
   border: 1px solid var(--border-light); border-radius: 24px; background: rgba(23,23,23,.6);
@@ -246,7 +246,8 @@ textarea:focus { outline: 0; }
 .send.working svg { display: none; }
 .send.working .spinner { display: block; }
 .inline-error { margin: 0 0 12px; padding: 10px 12px; border-radius: 12px; background: rgba(248,113,113,.1); color: #fecaca; font-size: 13px; }
-.send-status { margin: 0; color: var(--text); font-size: 13px; }
+.send-status { flex: 0 0 100%; margin: 0; color: var(--text); font-size: 13px; }
+.send-status:empty { display: none; }
 .send-status:not(:empty) { margin-bottom: 8px; }
 dialog { width: min(calc(100% - 32px), 460px); padding: 20px; border: 1px solid var(--border); border-radius: 16px; background: var(--surface); color: var(--text); box-shadow: 0 24px 64px -18px #000; }
 dialog::backdrop { background: rgba(0,0,0,.6); }
@@ -400,8 +401,8 @@ def recovery_page(
 <section class="workspace" aria-label="Repair conversation">
 <div class="messages" id="messages"><div class="empty" id="empty"><h1>What needs fixing?</h1>
 <p class="lede">Describe what broke and what changed just before. Möbius keeps running while the agent repairs this one container.</p></div></div>
-<div class="composer-wrap">{BRAIN_MARKUP}
-<p class="send-status" id="send-status" role="status"></p><form class="composer" id="composer"><label class="sr" for="message">Message recovery agent</label>
+<div class="composer-wrap"><p class="send-status" id="send-status" role="status"></p>{BRAIN_MARKUP}
+<form class="composer" id="composer"><label class="sr" for="message">Message recovery agent</label>
 <textarea id="message" rows="1" maxlength="32000" placeholder="Message the recovery agent…" aria-describedby="composer-hint" required></textarea>
 <span class="sr" id="composer-hint">Enter to send on desktop, Shift+Enter for a new line. On touch devices, use the Send button.</span>
 <button class="send" id="send" type="submit" aria-label="Send"><svg width="1em" height="1em" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path fill-rule="evenodd" d="M11.293 5.293a1 1 0 0 1 1.414 0l5 5a1 1 0 0 1-1.414 1.414L13 8.414V18a1 1 0 1 1-2 0V8.414l-3.293 3.293a1 1 0 0 1-1.414-1.414l5-5Z" clip-rule="evenodd"></path></svg><span class="spinner" aria-hidden="true"></span></button>
